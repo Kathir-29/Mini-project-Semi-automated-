@@ -1,0 +1,6 @@
+{
+  "name": "SecAssess – Web Vulnerability Scanner",
+  "description": "Authorized web vulnerability assessment platform combining OWASP ZAP, Nmap, and sqlmap live reporting with Gemini defensive remediation guidance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
