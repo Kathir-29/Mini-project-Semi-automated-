@@ -1,156 +1,132 @@
-import React, { useRef, useState } from 'react';
+import React, { useState } from 'react';
 import {
+  AlertTriangle,
+  Check,
   CheckCircle2,
-  Download,
+  Copy,
   Loader2,
+  Lock,
   Server,
-  Trash2,
-  Upload,
+  Terminal,
   XCircle,
 } from 'lucide-react';
-import type { AppSettings, ScanRecord } from '../types/scan';
-import { testBackendConnection } from '../services/scanApi';
-import { validateImportedScans } from '../utils/security';
-import { ConfirmDialog } from './ConfirmDialog';
+import { useAppContext } from '../context/AppContext';
+import type { HealthResponse, ToolId } from '../types';
+import { ApiError, getBackendHealth } from '../services/api';
+import { normalizeBackendUrl } from '../utils/fastapiNormalize';
+import { TOOL_LABELS } from '../utils/security';
 
-interface SettingsPageProps {
-  settings: AppSettings;
-  scans: ScanRecord[];
-  onUpdateSettings: (patch: Partial<AppSettings>) => void;
-  onImportScans: (scans: ScanRecord[]) => void;
-  onClearAllData: () => void;
-  onNotify: (type: 'success' | 'error' | 'info' | 'warning', title: string, description?: string) => void;
-}
+export function SettingsPage() {
+  const { backendUrl, updateBackendUrl, refreshHealth, demoMode, setDemoMode, notify } =
+    useAppContext();
 
-export function SettingsPage({
-  settings,
-  scans,
-  onUpdateSettings,
-  onImportScans,
-  onClearAllData,
-  onNotify,
-}: SettingsPageProps) {
-  const [backendInput, setBackendInput] = useState(settings.backendUrl);
+  const [urlInput, setUrlInput] = useState(backendUrl);
   const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<{
-    reachable: boolean;
-    message: string;
-  } | null>(null);
-  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [testHealth, setTestHealth] = useState<HealthResponse | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
 
-  const handleSaveBackendUrl = (e: React.FormEvent) => {
+  const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = backendInput.trim() || 'http://localhost:8000';
-    setBackendInput(trimmed);
-    onUpdateSettings({ backendUrl: trimmed });
-    onNotify('success', 'Backend URL saved', trimmed);
+    const cleaned = normalizeBackendUrl(urlInput);
+    setUrlInput(cleaned);
+    updateBackendUrl(cleaned);
+    void refreshHealth(cleaned);
+    notify('success', 'Backend URL saved', cleaned);
   };
 
   const handleTestConnection = async () => {
-    const trimmed = backendInput.trim() || 'http://localhost:8000';
-    onUpdateSettings({ backendUrl: trimmed });
+    const cleaned = normalizeBackendUrl(urlInput);
+    setUrlInput(cleaned);
+    updateBackendUrl(cleaned);
     setTesting(true);
-    setTestResult(null);
-    const res = await testBackendConnection(trimmed);
-    setTestResult({ reachable: res.reachable, message: res.message });
-    setTesting(false);
-    if (res.reachable) {
-      onNotify('success', 'Scanner backend connected', res.message);
-    } else {
-      onNotify('warning', 'Backend unreachable', 'Demo Mode remains available for testing.');
-    }
-  };
+    setTestError(null);
+    setTestHealth(null);
 
-  const handleExportJson = () => {
-    const payload = {
-      exportedAt: new Date().toISOString(),
-      application: 'SecAssess',
-      version: 1,
-      scans,
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `secassess-scans-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    onNotify('success', 'Scan history exported', `${scans.length} scan records saved as JSON.`);
-  };
-
-  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text);
-      const result = validateImportedScans(parsed);
-      if (!result.valid || !result.scans) {
-        onNotify('error', 'Import failed', result.error || 'Invalid scan JSON file.');
-        return;
-      }
-      onImportScans(result.scans);
-      onNotify(
-        'success',
-        'Scans imported',
-        `Loaded ${result.scans.length} scan record(s) into history.`
-      );
-    } catch {
-      onNotify('error', 'Import failed', 'Could not parse JSON file.');
+      const health = await getBackendHealth(cleaned);
+      setTestHealth(health);
+      void refreshHealth(cleaned);
+      notify('success', 'Backend connected', 'Tool health verified from /api/health.');
+    } catch (err) {
+      const detail = err instanceof ApiError ? err.detail : 'Backend is unreachable.';
+      setTestError(detail);
+      notify('error', 'Connection failed', detail);
     } finally {
-      if (fileInputRef.current) {
-        fileInputRef.current.value = '';
-      }
+      setTesting(false);
     }
   };
+
+  const handleCopy = async (cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedCmd(cmd);
+      window.setTimeout(() => setCopiedCmd(null), 1800);
+    } catch {
+      // ignore clipboard restrictions
+    }
+  };
+
+  const tunnelCommands = [
+    { label: 'Cloudflare Tunnel (no account required)', cmd: 'cloudflared tunnel --url http://localhost:8000' },
+    { label: 'ngrok Tunnel', cmd: 'ngrok http 8000' },
+  ];
 
   return (
     <div className="max-w-3xl mx-auto space-y-6">
       <div>
-        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-          Settings
-        </h1>
-        <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-          Configure your scanner backend connection, demo simulation mode, and local scan data portability.
+        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">Settings</h1>
+        <p className="mt-1 text-sm text-slate-400">
+          Configure your FastAPI scanner backend endpoint and optional Demo mode.
         </p>
       </div>
 
-      {/* Scanner Backend Connection */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-900/75 p-6 space-y-5">
+      {/* HTTPS Guidance Note */}
+      <div
+        role="note"
+        className="flex items-start gap-3 rounded-xl border border-cyan-500/35 bg-cyan-950/25 px-4 py-3.5 text-xs text-cyan-100"
+      >
+        <Lock className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
+        <div className="space-y-1.5 leading-relaxed">
+          <p>
+            The site is HTTPS, so the backend must also be HTTPS (use cloudflared or ngrok).
+          </p>
+          <p className="text-cyan-200/80">
+            Public HTTPS FastAPI URLs are automatically relayed through this dashboard&apos;s server so CORS restrictions and ngrok warning interstitials do not block REST calls or live SSE streams.
+          </p>
+        </div>
+      </div>
+
+      {/* Backend URL & Test Connection */}
+      <section className="rounded-xl border border-slate-800 bg-[#0d1629]/90 p-6 space-y-5">
         <div className="flex items-start gap-3">
-          <Server className="w-5 h-5 text-cyan-600 dark:text-cyan-400 shrink-0 mt-0.5" />
+          <Server className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
           <div>
-            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-              Scanner Backend API
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Connect to your self-hosted SecAssess orchestrator serving OWASP ZAP, Nmap, and sqlmap over REST + Server-Sent Events.
+            <h2 className="text-base font-semibold text-white">FastAPI Backend Connection</h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Saved in localStorage. All real scans, reports, and live SSE events use this URL.
             </p>
           </div>
         </div>
 
-        <form onSubmit={handleSaveBackendUrl} className="space-y-3">
-          <label
-            htmlFor="backend-url-input"
-            className="block text-sm font-medium text-slate-800 dark:text-slate-200"
-          >
+        <form onSubmit={handleSave} className="space-y-3">
+          <label htmlFor="settings-backend-url" className="block text-sm font-medium text-slate-200">
             Backend URL
           </label>
           <div className="flex flex-col sm:flex-row gap-2.5">
             <input
-              id="backend-url-input"
-              type="url"
-              value={backendInput}
-              onChange={(e) => setBackendInput(e.target.value)}
-              placeholder="http://localhost:8000"
-              className="flex-1 px-3.5 py-2.5 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/80 text-slate-900 dark:text-white focus:outline-none focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/25"
+              id="settings-backend-url"
+              type="text"
+              value={urlInput}
+              onChange={(e) => setUrlInput(e.target.value)}
+              placeholder="https://your-tunnel.trycloudflare.com or http://localhost:8000"
+              className="flex-1 px-3.5 py-2.5 text-sm font-mono rounded-lg border border-slate-700 bg-slate-950/80 text-white focus:outline-none focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/25"
             />
             <button
               type="button"
-              onClick={handleTestConnection}
+              onClick={() => void handleTestConnection()}
               disabled={testing}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-semibold border border-cyan-500/50 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-50 dark:hover:bg-cyan-950/40 disabled:opacity-60 transition-colors whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-semibold border border-cyan-500/50 text-cyan-300 hover:bg-cyan-950/40 disabled:opacity-60 transition-colors whitespace-nowrap"
             >
               {testing && <Loader2 className="w-4 h-4 animate-spin" />}
               Test connection
@@ -162,135 +138,139 @@ export function SettingsPage({
               Save
             </button>
           </div>
+          <p className="text-[11px] text-slate-500">
+            Enter only the base URL (e.g. <span className="font-mono text-slate-400">https://xxxx.trycloudflare.com</span>). Accidental trailing <span className="font-mono text-slate-400">/api</span> or <span className="font-mono text-slate-400">/api/health</span> suffixes are stripped automatically.
+          </p>
         </form>
 
-        {testResult && (
+        {testError && (
           <div
-            role="status"
-            className={`flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-xs ${
-              testResult.reachable
-                ? 'border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
-                : 'border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
-            }`}
+            role="alert"
+            className="rounded-lg border border-red-500/45 bg-red-950/35 p-3.5 text-xs text-red-200 flex items-start gap-2.5"
           >
-            {testResult.reachable ? (
-              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-            ) : (
-              <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            )}
-            <span>{testResult.message}</span>
+            <XCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+            <span>{testError}</span>
           </div>
         )}
 
-        {/* Demo Mode Toggle */}
-        <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+        {testHealth && (
+          <div className="rounded-lg border border-emerald-500/35 bg-emerald-950/20 p-4 space-y-3">
+            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+              <CheckCircle2 className="w-4 h-4" />
+              <span>Connected to FastAPI backend (/api/health OK)</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {(['nmap', 'zap', 'sqlmap'] as ToolId[]).map((tool) => {
+                const info = testHealth.tools[tool];
+                return (
+                  <div
+                    key={tool}
+                    className="rounded-md border border-slate-800 bg-slate-950/70 p-2.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-white">{TOOL_LABELS[tool]}</span>
+                      <span className={info?.ok ? 'text-emerald-400' : 'text-red-400'}>
+                        {info?.ok ? 'OK' : 'Missing'}
+                      </span>
+                    </div>
+                    <p className="mt-1 font-mono text-[11px] text-slate-400 break-words">
+                      {info?.ok ? info.version || 'Installed' : info?.error || 'Unavailable'}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+            <p className="text-xs text-slate-300">
+              Allowed hosts:{' '}
+              <span className="font-mono text-cyan-300">
+                {testHealth.allowed_hosts?.length ? testHealth.allowed_hosts.join(', ') : 'None listed'}
+              </span>{' '}
+              · Backend AI fallback:{' '}
+              <span className="font-mono text-slate-200">
+                {testHealth.ai_backend ? 'Enabled' : 'Disabled'}
+              </span>
+            </p>
+          </div>
+        )}
+
+        {/* Quick Tunnel Commands */}
+        <div className="pt-4 border-t border-slate-800/80 space-y-2.5">
+          <div className="flex items-center gap-2 text-xs font-semibold text-slate-300">
+            <Terminal className="w-3.5 h-3.5 text-cyan-400" />
+            <span>Expose your local FastAPI backend over HTTPS</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {tunnelCommands.map((item) => (
+              <div
+                key={item.cmd}
+                className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 flex flex-col justify-between gap-2"
+              >
+                <span className="text-[11px] text-slate-400">{item.label}</span>
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <code className="text-[11px] font-mono text-cyan-300 whitespace-nowrap overflow-x-auto">{item.cmd}</code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy(item.cmd)}
+                    aria-label={`Copy ${item.label} command`}
+                    className="p-1.5 rounded border border-slate-700 text-slate-300 hover:bg-slate-800 shrink-0"
+                  >
+                    {copiedCmd === item.cmd ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* Demo Mode Toggle (OFF by default) */}
+      <section className="rounded-xl border border-slate-800 bg-[#0d1629]/90 p-6 space-y-4">
+        <div className="flex items-start justify-between gap-4">
           <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-              Demo Mode Simulation
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Simulate live progress, logs, and realistic findings for ZAP, Nmap, and sqlmap without a running backend. Automatically activates as a fallback if the backend is unreachable.
+            <h2 className="text-base font-semibold text-white">Demo mode</h2>
+            <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+              Off by default. When enabled, SecAssess displays one fixed, clearly labelled sample dataset with a red &ldquo;DEMO DATA – NOT A REAL SCAN&rdquo; banner on every page and a &ldquo;DEMO DATA&rdquo; watermark on exported PDFs.
             </p>
           </div>
           <button
             type="button"
             role="switch"
-            aria-checked={settings.demoMode}
-            aria-label="Toggle Demo Mode"
+            aria-checked={demoMode}
+            aria-label="Toggle Demo mode"
             onClick={() => {
-              const next = !settings.demoMode;
-              onUpdateSettings({ demoMode: next });
-              onNotify(
-                'info',
-                next ? 'Demo mode enabled' : 'Live backend mode enabled',
+              const next = !demoMode;
+              setDemoMode(next);
+              notify(
+                next ? 'warning' : 'info',
+                next ? 'Demo mode enabled' : 'Demo mode disabled',
                 next
-                  ? 'Scans will run locally with realistic simulated findings.'
-                  : `Scans will call ${settings.backendUrl} (with automatic demo fallback if unreachable).`
+                  ? 'Showing the fixed sample dataset — not real scan data.'
+                  : 'Connected to real FastAPI backend results only.'
               );
             }}
             className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
-              settings.demoMode ? 'bg-cyan-600' : 'bg-slate-300 dark:bg-slate-700'
+              demoMode ? 'bg-red-600' : 'bg-slate-700'
             }`}
           >
             <span
               className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
-                settings.demoMode ? 'translate-x-5' : 'translate-x-0'
+                demoMode ? 'translate-x-5' : 'translate-x-0'
               }`}
             />
           </button>
         </div>
-      </div>
 
-      {/* Data Management */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-900/75 p-6 space-y-5">
-        <div>
-          <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-            Scan Data &amp; Portability
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Export scan history to JSON for archiving, import previously saved assessments, or clear all browser storage.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            onClick={handleExportJson}
-            disabled={scans.length === 0}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
-          >
-            <Download className="w-4 h-4" />
-            Export scan JSON ({scans.length})
-          </button>
-
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-          >
-            <Upload className="w-4 h-4" />
-            Import scan JSON
-          </button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="application/json,.json"
-            onChange={handleImportFile}
-            className="hidden"
-          />
-        </div>
-
-        <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h3 className="text-sm font-semibold text-red-700 dark:text-red-400">
-              Clear All Local Data
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Permanently deletes all saved scan history and active session results from localStorage.
-            </p>
+        {demoMode && (
+          <div className="rounded-lg border border-red-500/40 bg-red-950/30 px-3.5 py-2.5 text-xs text-red-200 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>Demo mode is currently ON. Turn it OFF before conducting real client assessments.</span>
           </div>
-          <button
-            type="button"
-            onClick={() => setConfirmClearOpen(true)}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold text-white bg-red-600 hover:bg-red-700 transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto"
-          >
-            <Trash2 className="w-4 h-4" />
-            Clear all data
-          </button>
-        </div>
-      </div>
-
-      <ConfirmDialog
-        open={confirmClearOpen}
-        title="Clear all saved scan data?"
-        description="This will remove all stored assessments and findings from this browser. Export a JSON backup first if you want to keep a copy."
-        confirmLabel="Clear All Data"
-        onCancel={() => setConfirmClearOpen(false)}
-        onConfirm={() => {
-          setConfirmClearOpen(false);
-          onClearAllData();
-        }}
-      />
+        )}
+      </section>
     </div>
   );
 }

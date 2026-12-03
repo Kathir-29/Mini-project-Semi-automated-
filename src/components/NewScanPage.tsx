@@ -1,277 +1,362 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   Database,
   Globe,
+  Loader2,
   Play,
   Radar,
+  RefreshCw,
   ShieldAlert,
-  ShieldCheck,
+  XCircle,
 } from 'lucide-react';
-import type { ScanMode, ScanRequestPayload, ToolId } from '../types/scan';
-import { validateTargetUrl } from '../utils/security';
+import { useAppContext } from '../context/AppContext';
+import type { ScanMode, ToolId } from '../types';
+import { ApiError } from '../services/api';
+import { isHostAllowed, validateTargetUrl } from '../utils/security';
+import { BackendOfflineCard } from './BackendOfflineCard';
 
-interface NewScanPageProps {
-  onStartScan: (payload: ScanRequestPayload) => void;
-  demoMode: boolean;
-  isScanning: boolean;
-}
-
-const TOOL_CARDS: Array<{
+const TOOL_DEFINITIONS: Array<{
   id: ToolId;
   name: string;
   description: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   {
-    id: 'zap',
-    name: 'OWASP ZAP',
-    description: 'Inspects HTTP security headers, cookies, XSS, CORS, and OWASP Top 10 web flaws.',
-    icon: ShieldAlert,
-  },
-  {
     id: 'nmap',
     name: 'Nmap',
-    description: 'Discovers open TCP/UDP ports, running network services, versions, and risky exposures.',
+    description: 'Ports, services, versions',
     icon: Radar,
+  },
+  {
+    id: 'zap',
+    name: 'OWASP ZAP',
+    description: 'Web vulnerabilities, headers, cookies, XSS',
+    icon: ShieldAlert,
   },
   {
     id: 'sqlmap',
     name: 'sqlmap',
-    description: 'Tests query and form parameters for SQL injection vulnerabilities and identifies DBMS.',
+    description: 'Confirms SQL injection on URLs with parameters',
     icon: Database,
   },
 ];
 
-export function NewScanPage({ onStartScan, demoMode, isScanning }: NewScanPageProps) {
+export function NewScanPage() {
+  const {
+    demoMode,
+    health,
+    healthLoading,
+    healthError,
+    refreshHealth,
+    startNewScan,
+    notify,
+  } = useAppContext();
+
   const [url, setUrl] = useState('');
   const [client, setClient] = useState('');
   const [tester, setTester] = useState('');
-  const [authorized, setAuthorized] = useState(false);
-  const [selectedTools, setSelectedTools] = useState<ToolId[]>(['zap', 'nmap', 'sqlmap']);
+  const [selectedTools, setSelectedTools] = useState<ToolId[]>(['nmap', 'zap', 'sqlmap']);
   const [mode, setMode] = useState<ScanMode>('safe');
+  const [authorised, setAuthorised] = useState(false);
   const [touchedUrl, setTouchedUrl] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
-  const urlCheck = validateTargetUrl(url);
-  const showUrlError = touchedUrl && url.trim().length > 0 && !urlCheck.valid;
+  // Automatically deselect tools reported unavailable by /api/health
+  useEffect(() => {
+    if (!health) return;
+    setSelectedTools((prev) => prev.filter((t) => health.tools[t]?.ok !== false));
+  }, [health]);
+
+  const urlEval = useMemo(() => validateTargetUrl(url), [url]);
+  const showUrlError = touchedUrl && url.trim().length > 0 && !urlEval.valid;
+
+  const hostDisallowed = useMemo(() => {
+    if (!urlEval.valid || !urlEval.hostname || !health?.allowed_hosts?.length) return false;
+    return !isHostAllowed(urlEval.hostname, health.allowed_hosts);
+  }, [health?.allowed_hosts, urlEval.hostname, urlEval.valid]);
 
   const toggleTool = (toolId: ToolId) => {
+    if (health && health.tools[toolId] && !health.tools[toolId].ok) return;
     setSelectedTools((prev) =>
       prev.includes(toolId) ? prev.filter((t) => t !== toolId) : [...prev, toolId]
     );
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const backendReady = demoMode || Boolean(health?.ok);
+  const canSubmit =
+    authorised &&
+    !submitting &&
+    backendReady &&
+    selectedTools.length > 0 &&
+    urlEval.valid;
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setTouchedUrl(true);
+    setSubmitError(null);
 
-    const check = validateTargetUrl(url);
-    if (!check.valid || !check.normalized) {
-      setFormError(check.error ?? 'Please enter a valid http:// or https:// URL.');
+    if (!urlEval.valid || !urlEval.normalized) {
+      setSubmitError(urlEval.error || 'Enter a valid http:// or https:// target URL.');
       return;
     }
-    if (!authorized) {
-      setFormError('Written client authorization is required before starting a scan.');
+    if (!authorised) {
+      setSubmitError('Written owner authorisation is required before starting a scan.');
       return;
     }
     if (selectedTools.length === 0) {
-      setFormError('Select at least one scanner tool to run.');
+      setSubmitError('Select at least one available scanner tool.');
       return;
     }
 
-    setFormError(null);
-    onStartScan({
-      url: check.normalized,
-      client: client.trim() || new URL(check.normalized).hostname,
-      tester: tester.trim() || 'Lead Security Analyst',
-      tools: selectedTools,
-      mode,
-    });
+    setSubmitting(true);
+    try {
+      await startNewScan({
+        url: urlEval.normalized,
+        client: client.trim() || urlEval.hostname || 'Client',
+        tester: tester.trim() || 'Analyst',
+        tools: selectedTools,
+        mode,
+        authorised: true,
+      });
+    } catch (err) {
+      const detail = err instanceof ApiError ? err.detail : 'Failed to start scan.';
+      setSubmitError(detail);
+      notify('error', 'Could not start scan', detail);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const canStart = authorized && !isScanning && selectedTools.length > 0;
-
   return (
-    <div className="max-w-4xl mx-auto space-y-4">
-      {/* Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-2">
-        <div>
-          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
-            New Security Assessment
-          </h1>
-          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Configure an authorized vulnerability scan across OWASP ZAP, Nmap, and sqlmap.
-          </p>
-        </div>
-        {demoMode && (
-          <div className="text-xs font-medium text-cyan-700 dark:text-cyan-400">
-            Demo simulation enabled · Instant offline results
-          </div>
-        )}
-      </div>
-
-      {/* Authorization Policy Banner */}
-      <div
-        role="note"
-        className="flex items-start gap-3 rounded-xl border border-amber-300/80 dark:border-amber-500/30 bg-amber-50/90 dark:bg-amber-950/30 px-4 py-3 text-amber-950 dark:text-amber-200"
-      >
-        <ShieldCheck className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-        <p className="text-sm font-medium leading-relaxed">
-          Only scan systems you own or are authorized to test. Written client consent is mandatory for every assessment.
+    <div className="max-w-5xl mx-auto space-y-5">
+      <div>
+        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">New Scan</h1>
+        <p className="mt-1 text-sm text-slate-400">
+          Launch an authorised Nmap, OWASP ZAP, and sqlmap assessment through your FastAPI backend.
         </p>
       </div>
 
-      {/* Scan Configuration Form */}
+      {/* Backend & Tools Status Card (from GET /api/health) */}
+      {!demoMode && healthError ? (
+        <BackendOfflineCard
+          reason={healthError}
+          onRetry={() => void refreshHealth()}
+          retrying={healthLoading}
+        />
+      ) : (
+        <section
+          aria-label="Backend and tools status"
+          className="rounded-xl border border-slate-800 bg-[#0d1629]/90 p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-white">Backend &amp; tools status</h2>
+              <p className="text-xs text-slate-400">
+                Live tool verification from <span className="font-mono">GET /api/health</span>
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void refreshHealth()}
+              disabled={healthLoading}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-700 text-slate-300 hover:bg-slate-800 disabled:opacity-60 transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${healthLoading ? 'animate-spin' : ''}`} />
+              Refresh status
+            </button>
+          </div>
+
+          {healthLoading && !health ? (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 animate-pulse">
+              {[0, 1, 2].map((idx) => (
+                <div key={idx} className="h-16 rounded-lg bg-slate-800/70" />
+              ))}
+            </div>
+          ) : health ? (
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {TOOL_DEFINITIONS.map((tool) => {
+                  const status = health.tools[tool.id];
+                  const ok = Boolean(status?.ok);
+                  return (
+                    <div
+                      key={tool.id}
+                      className={`rounded-lg border p-3.5 ${
+                        ok
+                          ? 'border-emerald-500/30 bg-emerald-950/20'
+                          : 'border-red-500/35 bg-red-950/25'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-white">{tool.name}</span>
+                        {ok ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            Ready
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-xs font-medium text-red-400">
+                            <XCircle className="w-3.5 h-3.5" />
+                            Unavailable
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1.5 text-[11px] font-mono text-slate-300 break-words">
+                        {ok
+                          ? status.version || 'Version verified'
+                          : status?.error || 'Tool not detected on backend'}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                <span className="font-medium text-slate-400">Allowed hosts:</span>
+                {health.allowed_hosts && health.allowed_hosts.length > 0 ? (
+                  <span className="font-mono text-cyan-300">
+                    {health.allowed_hosts.join(' · ')}
+                  </span>
+                ) : (
+                  <span className="text-slate-500">No host restrictions returned by backend</span>
+                )}
+              </div>
+            </>
+          ) : null}
+        </section>
+      )}
+
+      {/* Scan Form */}
       <form
         onSubmit={handleSubmit}
         noValidate
-        className="rounded-xl border border-slate-200 dark:border-slate-800/90 bg-white/90 dark:bg-slate-900/75 backdrop-blur-md p-5 sm:p-6 space-y-5"
+        className="rounded-xl border border-slate-800 bg-[#0d1629]/90 p-5 sm:p-6 space-y-5"
       >
         {/* Target URL */}
         <div>
-          <label
-            htmlFor="target-url-input"
-            className="block text-sm font-semibold text-slate-900 dark:text-slate-100 mb-1.5"
-          >
-            Enter client website URL
+          <label htmlFor="scan-target-url" className="block text-sm font-semibold text-white mb-1.5">
+            Target URL
           </label>
           <div className="relative">
             <Globe className="w-5 h-5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
-              id="target-url-input"
+              id="scan-target-url"
               type="url"
+              required
               value={url}
               onChange={(e) => {
                 setUrl(e.target.value);
-                if (formError) setFormError(null);
+                if (submitError) setSubmitError(null);
               }}
               onBlur={() => setTouchedUrl(true)}
-              placeholder="https://client-application.com"
-              autoComplete="url"
-              required
-              aria-invalid={showUrlError}
-              className={`w-full pl-11 pr-4 py-3 text-base font-mono rounded-lg border bg-slate-50 dark:bg-slate-950/80 text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-colors ${
+              placeholder="https://authorised-target.example.com"
+              className={`w-full pl-11 pr-4 py-3 text-base font-mono rounded-lg border bg-slate-950/80 text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-colors ${
                 showUrlError
                   ? 'border-red-500 focus:ring-red-500/30'
-                  : 'border-slate-300 dark:border-slate-700 focus:border-cyan-500 focus:ring-cyan-500/25'
+                  : 'border-slate-700 focus:border-cyan-500 focus:ring-cyan-500/25'
               }`}
             />
           </div>
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-            {showUrlError ? (
-              <p className="text-xs font-medium text-red-600 dark:text-red-400">
-                {urlCheck.error}
-              </p>
-            ) : (
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Must begin with <span className="font-mono">http://</span> or{' '}
-                <span className="font-mono">https://</span>
-              </p>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                setUrl('https://portal.acme-retail.example');
-                if (!client) setClient('Acme Retail Systems');
-                if (!tester) setTester('Priya Nair');
-                setTouchedUrl(true);
-                setFormError(null);
-              }}
-              className="text-xs font-medium text-cyan-700 dark:text-cyan-400 hover:underline"
+          {showUrlError && (
+            <p className="mt-1.5 text-xs text-red-400">{urlEval.error}</p>
+          )}
+          {hostDisallowed && (
+            <div
+              role="alert"
+              className="mt-2.5 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/35 px-3 py-2 text-xs text-amber-200"
             >
-              Fill sample target
-            </button>
-          </div>
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                Host <span className="font-mono font-semibold">{urlEval.hostname}</span> is not in the backend&apos;s{' '}
+                <span className="font-mono">allowed_hosts</span> list. The backend may reject this scan unless the host is allowlisted.
+              </span>
+            </div>
+          )}
         </div>
 
-        {/* Client & Tester Fields */}
+        {/* Client & Tester */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label
-              htmlFor="client-name-input"
-              className="block text-sm font-medium text-slate-800 dark:text-slate-200 mb-1.5"
-            >
+            <label htmlFor="scan-client" className="block text-sm font-medium text-slate-200 mb-1.5">
               Client name
             </label>
             <input
-              id="client-name-input"
+              id="scan-client"
               type="text"
               value={client}
               onChange={(e) => setClient(e.target.value)}
-              placeholder="e.g. Northstar Health Systems"
-              className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/80 text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/25 transition-colors"
+              placeholder="e.g. Meridian Systems Ltd"
+              className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-700 bg-slate-950/80 text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/25"
             />
           </div>
           <div>
-            <label
-              htmlFor="tester-name-input"
-              className="block text-sm font-medium text-slate-800 dark:text-slate-200 mb-1.5"
-            >
+            <label htmlFor="scan-tester" className="block text-sm font-medium text-slate-200 mb-1.5">
               Tester name
             </label>
             <input
-              id="tester-name-input"
+              id="scan-tester"
               type="text"
               value={tester}
               onChange={(e) => setTester(e.target.value)}
-              placeholder="e.g. Jordan Reyes, OSCP"
-              className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/80 text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/25 transition-colors"
+              placeholder="e.g. Alex Mercer"
+              className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-700 bg-slate-950/80 text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/25"
             />
           </div>
         </div>
 
-        {/* Tool Selection */}
+        {/* Tools */}
         <div>
-          <div className="flex items-center justify-between mb-2.5">
-            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Scanner Modules
-            </span>
-            <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              {selectedTools.length} of 3 selected
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-sm font-semibold text-white">Scanners to run</span>
+            <span className="text-xs text-slate-400 tabular-nums">
+              {selectedTools.length} selected
             </span>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-            {TOOL_CARDS.map((tool) => {
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {TOOL_DEFINITIONS.map((tool) => {
               const Icon = tool.icon;
-              const active = selectedTools.includes(tool.id);
+              const unavailable = Boolean(health && health.tools[tool.id] && !health.tools[tool.id].ok);
+              const checked = !unavailable && selectedTools.includes(tool.id);
+
               return (
                 <button
                   key={tool.id}
                   type="button"
                   role="checkbox"
-                  aria-checked={active}
+                  aria-checked={checked}
+                  disabled={unavailable}
                   onClick={() => toggleTool(tool.id)}
-                  className={`text-left rounded-xl border p-4 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
-                    active
-                      ? 'border-cyan-500/80 bg-cyan-50/60 dark:bg-cyan-950/25'
-                      : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/40 opacity-75 hover:opacity-100'
+                  className={`text-left rounded-xl border p-4 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                    unavailable
+                      ? 'border-slate-800 bg-slate-950/40 opacity-50 cursor-not-allowed'
+                      : checked
+                        ? 'border-cyan-500/75 bg-cyan-950/25'
+                        : 'border-slate-800 bg-slate-950/50 hover:border-slate-700'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
-                      <Icon
-                        className={`w-4 h-4 ${
-                          active ? 'text-cyan-600 dark:text-cyan-400' : 'text-slate-400'
-                        }`}
-                      />
-                      <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                        {tool.name}
-                      </span>
+                    <div className="flex items-center gap-2">
+                      <Icon className={`w-4 h-4 ${checked ? 'text-cyan-400' : 'text-slate-400'}`} />
+                      <span className="text-sm font-semibold text-white">{tool.name}</span>
                     </div>
                     <span
-                      className={`w-5 h-5 rounded flex items-center justify-center border transition-colors ${
-                        active
+                      className={`w-5 h-5 rounded border flex items-center justify-center ${
+                        checked
                           ? 'bg-cyan-600 border-cyan-600 text-white'
-                          : 'border-slate-300 dark:border-slate-600 bg-transparent'
+                          : 'border-slate-600 bg-transparent'
                       }`}
                     >
-                      {active && <Check className="w-3.5 h-3.5" />}
+                      {checked && <Check className="w-3.5 h-3.5" />}
                     </span>
                   </div>
-                  <p className="mt-2.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                    {tool.description}
+                  <p className="mt-2 text-xs text-slate-400 leading-relaxed">
+                    {unavailable
+                      ? health?.tools[tool.id]?.error || 'Unavailable on backend'
+                      : tool.description}
                   </p>
                 </button>
               );
@@ -279,11 +364,9 @@ export function NewScanPage({ onStartScan, demoMode, isScanning }: NewScanPagePr
           </div>
         </div>
 
-        {/* Scan Mode Selector */}
+        {/* Mode */}
         <div>
-          <span className="block text-sm font-semibold text-slate-900 dark:text-slate-100 mb-2.5">
-            Scan Mode
-          </span>
+          <span className="block text-sm font-semibold text-white mb-2">Scan Mode</span>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <button
               type="button"
@@ -292,24 +375,22 @@ export function NewScanPage({ onStartScan, demoMode, isScanning }: NewScanPagePr
               onClick={() => setMode('safe')}
               className={`text-left rounded-xl border p-4 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
                 mode === 'safe'
-                  ? 'border-cyan-500/80 bg-cyan-50/60 dark:bg-cyan-950/25'
-                  : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                  ? 'border-cyan-500/75 bg-cyan-950/25'
+                  : 'border-slate-800 bg-slate-950/50 hover:border-slate-700'
               }`}
             >
               <div className="flex items-center justify-between">
-                <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Safe (passive, non-intrusive)
-                </span>
+                <span className="text-sm font-semibold text-white">Safe (passive)</span>
                 <span
                   className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${
-                    mode === 'safe' ? 'border-cyan-500' : 'border-slate-400 dark:border-slate-600'
+                    mode === 'safe' ? 'border-cyan-400' : 'border-slate-600'
                   }`}
                 >
-                  {mode === 'safe' && <span className="w-2 h-2 rounded-full bg-cyan-500" />}
+                  {mode === 'safe' && <span className="w-2 h-2 rounded-full bg-cyan-400" />}
                 </span>
               </div>
-              <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400">
-                Inspects headers, cookies, TLS, service banners, and non-destructive parameter checks without altering application state.
+              <p className="mt-1 text-xs text-slate-400">
+                Non-intrusive passive checks, header analysis, and standard service discovery.
               </p>
             </button>
 
@@ -320,24 +401,22 @@ export function NewScanPage({ onStartScan, demoMode, isScanning }: NewScanPagePr
               onClick={() => setMode('full')}
               className={`text-left rounded-xl border p-4 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
                 mode === 'full'
-                  ? 'border-orange-500/80 bg-orange-50/60 dark:bg-orange-950/25'
-                  : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                  ? 'border-amber-500/75 bg-amber-950/25'
+                  : 'border-slate-800 bg-slate-950/50 hover:border-slate-700'
               }`}
             >
               <div className="flex items-center justify-between">
-                <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Full (active scan)
-                </span>
+                <span className="text-sm font-semibold text-white">Full (active)</span>
                 <span
                   className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${
-                    mode === 'full' ? 'border-orange-500' : 'border-slate-400 dark:border-slate-600'
+                    mode === 'full' ? 'border-amber-400' : 'border-slate-600'
                   }`}
                 >
-                  {mode === 'full' && <span className="w-2 h-2 rounded-full bg-orange-500" />}
+                  {mode === 'full' && <span className="w-2 h-2 rounded-full bg-amber-400" />}
                 </span>
               </div>
-              <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400">
-                Runs active ZAP probing, expanded Nmap version checks, and deeper sqlmap verification. Use in approved windows.
+              <p className="mt-1 text-xs text-slate-400">
+                Active vulnerability probing and deeper parameter checks.
               </p>
             </button>
           </div>
@@ -345,61 +424,67 @@ export function NewScanPage({ onStartScan, demoMode, isScanning }: NewScanPagePr
           {mode === 'full' && (
             <div
               role="alert"
-              className="mt-3 flex items-start gap-2.5 rounded-lg border border-orange-300 dark:border-orange-500/40 bg-orange-50 dark:bg-orange-950/30 px-3.5 py-2.5 text-xs text-orange-900 dark:text-orange-200"
+              className="mt-3 flex items-start gap-2.5 rounded-lg border border-amber-500/45 bg-amber-950/35 px-3.5 py-2.5 text-xs text-amber-200"
             >
-              <AlertTriangle className="w-4 h-4 text-orange-600 dark:text-orange-400 shrink-0 mt-0.5" />
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
               <span>
-                <strong>Active Scan Warning:</strong> Full mode sends active probes that may trigger WAF alerts, rate limits, or elevated server load. Ensure you have explicit approval for active testing on this environment.
+                Active scanning sends attack-style test requests. Only use with written client approval.
               </span>
             </div>
           )}
         </div>
 
-        {/* Mandatory Written Authorization Checkbox */}
-        <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
+        {/* Required Authorisation Checkbox */}
+        <div className="pt-2 border-t border-slate-800">
           <label
-            htmlFor="authorization-checkbox"
+            htmlFor="scan-authorised-checkbox"
             className="flex items-start gap-3 cursor-pointer select-none"
           >
             <input
-              id="authorization-checkbox"
+              id="scan-authorised-checkbox"
               type="checkbox"
-              checked={authorized}
+              checked={authorised}
               onChange={(e) => {
-                setAuthorized(e.target.checked);
-                if (formError) setFormError(null);
+                setAuthorised(e.target.checked);
+                if (submitError) setSubmitError(null);
               }}
-              className="mt-0.5 w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-cyan-600 focus:ring-cyan-500 cursor-pointer"
+              className="mt-0.5 w-4 h-4 rounded border-slate-600 bg-slate-900 text-cyan-500 focus:ring-cyan-500"
             />
-            <span className="text-sm font-medium text-slate-800 dark:text-slate-200 leading-relaxed">
-              I confirm I have written permission from the client to test this website.
+            <span className="text-sm font-medium text-slate-200">
+              I have written authorisation from the owner to test this target.
             </span>
           </label>
         </div>
 
-        {formError && (
+        {submitError && (
           <div
             role="alert"
-            className="rounded-lg border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-950/35 px-3.5 py-2.5 text-xs font-medium text-red-800 dark:text-red-300"
+            className="rounded-lg border border-red-500/45 bg-red-950/40 px-3.5 py-2.5 text-xs text-red-200"
           >
-            {formError}
+            {submitError}
           </div>
         )}
 
-        {/* Submit Action */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            {authorized
-              ? 'Authorization confirmed. Ready to launch assessment.'
-              : 'Check the authorization confirmation above to enable scanning.'}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <p className="text-xs text-slate-400">
+            {!backendReady
+              ? 'Connect to a live FastAPI backend (or enable Demo mode in Settings) to start.'
+              : authorised
+                ? 'Authorisation confirmed. Ready to submit scan.'
+                : 'Tick the written authorisation confirmation above to enable Start Scan.'}
           </p>
+
           <button
             type="submit"
-            disabled={!canStart}
-            className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-lg text-sm font-semibold text-white bg-cyan-600 hover:bg-cyan-500 disabled:bg-slate-300 dark:disabled:bg-slate-800 disabled:text-slate-500 dark:disabled:text-slate-500 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+            disabled={!canSubmit}
+            className="inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-lg text-sm font-semibold text-white bg-cyan-600 hover:bg-cyan-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
           >
-            <Play className="w-4 h-4" />
-            <span>{isScanning ? 'Scan Running...' : 'Start Scan'}</span>
+            {submitting ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Play className="w-4 h-4" />
+            )}
+            <span>{submitting ? 'Starting Scan...' : 'Start Scan'}</span>
           </button>
         </div>
       </form>

@@ -1,174 +1,169 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  calculateSecurityScore,
-  compareScans,
-  countBySeverity,
-  filterAndSortFindings,
-  formatDuration,
-  sanitizeExternalUrl,
-  validateImportedScans,
+  buildFindingAiPrompt,
+  calculateSummaryFromFindings,
+  compareTwoScans,
+  evaluatePassword,
+  isHostAllowed,
+  redactSensitiveEvidence,
+  validateEmail,
   validateTargetUrl,
 } from './security';
-import type { Finding, ScanRecord } from '../types/scan';
+import type { Finding, ScanDetail } from '../types';
 
-const sampleFindings: Finding[] = [
+const baseFindings: Finding[] = [
   {
-    id: 'f1',
+    id: '1',
     tool: 'sqlmap',
-    title: 'SQL Injection on id parameter',
+    title: 'SQL Injection on parameter id',
     severity: 'Critical',
-    location: '/api/orders?id=104',
-    description: 'Unsanitized query parameter',
-    evidence: 'MySQL 8.0 boolean-based blind confirmed',
-    remediation: 'Use parameterized prepared statements',
+    location: 'https://app.example.com/item?id=1',
+    description: 'SQLi',
+    evidence: 'MySQL boolean-based blind',
+    remediation: 'Use prepared statements',
     owasp: 'A03:2021 – Injection',
+    status: 'confirmed',
   },
   {
-    id: 'f2',
+    id: '2',
     tool: 'zap',
-    title: 'Reflected Cross-Site Scripting (XSS)',
+    title: 'Reflected XSS',
     severity: 'High',
-    location: '/search?q=test',
-    description: 'Unencoded reflection in search heading',
-    evidence: 'Response echoes query parameter raw',
-    remediation: 'Apply contextual HTML output encoding',
+    location: 'https://app.example.com/search?q=1',
+    description: 'XSS',
+    evidence: 'Reflected payload',
+    remediation: 'Encode output',
     owasp: 'A03:2021 – Injection',
+    status: 'unreviewed',
   },
   {
-    id: 'f3',
+    id: '3',
     tool: 'zap',
-    title: 'Missing Content-Security-Policy Header',
+    title: 'Missing CSP Header',
     severity: 'Medium',
-    location: 'https://demo.example.com/',
-    description: 'No CSP response header detected',
-    evidence: 'HTTP/1.1 200 OK without Content-Security-Policy',
-    remediation: 'Add strict Content-Security-Policy header',
+    location: 'https://app.example.com/',
+    description: 'CSP missing',
+    evidence: 'Header absent',
+    remediation: 'Add CSP',
     owasp: 'A05:2021 – Security Misconfiguration',
+    status: 'unreviewed',
   },
   {
-    id: 'f4',
+    id: '4',
     tool: 'nmap',
-    title: 'Open Port 443/tcp (HTTPS)',
+    title: 'Server Version Banner',
+    severity: 'Low',
+    location: '80/tcp',
+    description: 'Banner visible',
+    evidence: 'nginx/1.24',
+    remediation: 'Hide tokens',
+    status: 'unreviewed',
+  },
+  {
+    id: '5',
+    tool: 'nmap',
+    title: 'HTTPS Listener Open',
     severity: 'Info',
     location: '443/tcp',
-    description: 'Standard TLS web listener',
-    evidence: 'nginx 1.24.0 TLSv1.3',
-    remediation: 'Keep TLS ciphers updated',
-    owasp: 'A05:2021 – Security Misconfiguration',
+    description: 'Expected HTTPS',
+    evidence: '443/tcp open',
+    remediation: 'Keep TLS current',
+    status: 'unreviewed',
   },
 ];
 
-test('validateTargetUrl accepts http/https and rejects unsafe or malformed URLs', () => {
-  assert.equal(validateTargetUrl('https://client.example.com/').valid, true);
-  assert.equal(validateTargetUrl('https://client.example.com/').normalized, 'https://client.example.com');
-  assert.equal(validateTargetUrl('http://localhost:8080').valid, true);
-  assert.equal(validateTargetUrl('javascript:alert(1)').valid, false);
-  assert.equal(validateTargetUrl('ftp://files.example.com').valid, false);
-  assert.equal(validateTargetUrl('').valid, false);
-  assert.equal(sanitizeExternalUrl('javascript:alert(1)'), null);
-  assert.equal(sanitizeExternalUrl('https://example.com/test'), 'https://example.com/test');
-});
+test('calculateSummaryFromFindings matches exact Section 6 formula and excludes false positives', () => {
+  // 100 - (15*1 + 10*1 + 2*1 + 1*1) = 100 - 28 = 72 -> Grade C (Info = 0)
+  const summary = calculateSummaryFromFindings(baseFindings);
+  assert.equal(summary.score, 72);
+  assert.equal(summary.grade, 'C');
+  assert.equal(summary.total, 5);
+  assert.equal(summary.per_tool.zap.total, 2);
+  assert.equal(summary.per_tool.nmap.total, 2);
+  assert.equal(summary.per_tool.sqlmap.total, 1);
 
-test('calculateSecurityScore computes weighted score and letter grades accurately', () => {
-  const clean = calculateSecurityScore([]);
+  // Marking the Critical finding as false_positive excludes it: 100 - (10 + 2 + 1) = 87 -> Grade B
+  const withFp = baseFindings.map((f) =>
+    f.id === '1' ? { ...f, status: 'false_positive' as const } : f
+  );
+  const summaryFp = calculateSummaryFromFindings(withFp);
+  assert.equal(summaryFp.Critical, 0);
+  assert.equal(summaryFp.score, 87);
+  assert.equal(summaryFp.grade, 'B');
+  assert.equal(summaryFp.total, 4);
+
+  // Clean scan = 100 -> Grade A
+  const clean = calculateSummaryFromFindings([]);
   assert.equal(clean.score, 100);
   assert.equal(clean.grade, 'A');
-
-  const mixed = calculateSecurityScore(sampleFindings);
-  // weighted = 22 + 11 + 5 + 0.5 = 38.5 -> round(100 * exp(-38.5/85)) = 64 -> Grade C
-  assert.equal(mixed.score, 64);
-  assert.equal(mixed.grade, 'C');
-
-  const counts = countBySeverity(sampleFindings);
-  assert.equal(counts.Critical, 1);
-  assert.equal(counts.High, 1);
-  assert.equal(counts.Medium, 1);
-  assert.equal(counts.Info, 1);
-  assert.equal(counts.total, 4);
 });
 
-test('filterAndSortFindings filters by severity/search and sorts deterministically', () => {
-  const byHigh = filterAndSortFindings(sampleFindings, {
-    search: '',
-    severity: 'High',
-    sortField: 'severity',
-    sortDirection: 'desc',
-  });
-  assert.equal(byHigh.length, 1);
-  assert.equal(byHigh[0].id, 'f2');
+test('evaluatePassword and validateEmail enforce auth validation rules', () => {
+  assert.equal(validateEmail('analyst@company.org'), true);
+  assert.equal(validateEmail('invalid-email'), false);
 
-  const searchRes = filterAndSortFindings(sampleFindings, {
-    search: 'mysql',
-    severity: 'All',
-    sortField: 'severity',
-    sortDirection: 'desc',
-  });
-  assert.equal(searchRes.length, 1);
-  assert.equal(searchRes[0].id, 'f1');
-
-  const sortedAsc = filterAndSortFindings(sampleFindings, {
-    search: '',
-    severity: 'All',
-    sortField: 'severity',
-    sortDirection: 'asc',
-  });
-  assert.equal(sortedAsc[0].severity, 'Info');
-  assert.equal(sortedAsc[sortedAsc.length - 1].severity, 'Critical');
+  assert.equal(evaluatePassword('short1').valid, false);
+  assert.equal(evaluatePassword('onlyletters').valid, false);
+  assert.equal(evaluatePassword('12345678').valid, false);
+  assert.equal(evaluatePassword('alpha123').valid, true);
+  assert.equal(evaluatePassword('alpha123').strength, 'medium');
+  assert.equal(evaluatePassword('Str0ng!Pass2026').strength, 'strong');
 });
 
-test('compareScans detects new, resolved, and persisting findings plus score delta', () => {
-  const baseScan: ScanRecord = {
-    id: 'scan-1',
-    url: 'https://demo.example.com',
-    client: 'Demo Corp',
-    tester: 'Alex',
-    mode: 'safe',
-    tools: ['zap', 'nmap', 'sqlmap'],
-    status: 'Completed',
-    startedAt: '2026-11-01T10:00:00.000Z',
-    durationSeconds: 30,
-    isDemo: true,
-    findings: [sampleFindings[0], sampleFindings[2]],
-    toolStates: {
-      zap: { tool: 'zap', enabled: true, status: 'Completed', progress: 100, logs: [] },
-      nmap: { tool: 'nmap', enabled: true, status: 'Completed', progress: 100, logs: [] },
-      sqlmap: { tool: 'sqlmap', enabled: true, status: 'Completed', progress: 100, logs: [] },
+test('validateTargetUrl and isHostAllowed verify target schemes and allowlists', () => {
+  const valid = validateTargetUrl('https://staging.client.org/');
+  assert.equal(valid.valid, true);
+  assert.equal(valid.hostname, 'staging.client.org');
+  assert.equal(validateTargetUrl('ftp://files.client.org').valid, false);
+  assert.equal(validateTargetUrl('javascript:alert(1)').valid, false);
+
+  assert.equal(isHostAllowed('staging.client.org', ['*.client.org']), true);
+  assert.equal(isHostAllowed('other.org', ['*.client.org', 'localhost']), false);
+  assert.equal(isHostAllowed('localhost', ['localhost', '127.0.0.1']), true);
+});
+
+test('compareTwoScans matches findings by tool + title + location', () => {
+  const makeScan = (id: string, findings: Finding[]): ScanDetail => ({
+    id,
+    created: '2026-12-01T00:00:00Z',
+    request: {
+      url: 'https://app.example.com',
+      client: 'Example',
+      tester: 'Tester',
+      tools: ['nmap', 'zap', 'sqlmap'],
+      mode: 'safe',
     },
-  };
+    status: 'completed',
+    summary: calculateSummaryFromFindings(findings),
+    meta: {},
+    findings,
+  });
 
-  const latestScan: ScanRecord = {
-    ...baseScan,
-    id: 'scan-2',
-    startedAt: '2026-12-01T10:00:00.000Z',
-    findings: [sampleFindings[2], sampleFindings[3]],
-  };
+  const older = makeScan('old', [baseFindings[0], baseFindings[2]]);
+  const newer = makeScan('new', [baseFindings[2], baseFindings[3]]);
 
-  const diff = compareScans(latestScan, baseScan);
-  assert.equal(diff.resolvedFindings.length, 1);
-  assert.equal(diff.resolvedFindings[0].id, 'f1');
+  const diff = compareTwoScans(newer, older);
+  assert.equal(diff.fixedFindings.length, 1);
+  assert.equal(diff.fixedFindings[0].id, '1');
   assert.equal(diff.newFindings.length, 1);
-  assert.equal(diff.newFindings[0].id, 'f4');
-  assert.equal(diff.persistingFindings.length, 1);
+  assert.equal(diff.newFindings[0].id, '4');
+  assert.equal(diff.stillOpenFindings.length, 1);
   assert.equal(diff.scoreDelta > 0, true);
 });
 
-test('validateImportedScans accepts valid exports and rejects invalid payloads', () => {
-  const invalid = validateImportedScans({ foo: 'bar' });
-  assert.equal(invalid.valid, false);
+test('redactSensitiveEvidence and buildFindingAiPrompt strip credentials and clamp length', () => {
+  const raw = 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc.def\nCookie: sid=secret123\npassword=hunter2';
+  const clean = redactSensitiveEvidence(raw, 1500);
+  assert.equal(clean.includes('eyJhbGciOiJIUzI1NiJ9'), false);
+  assert.equal(clean.includes('secret123'), false);
+  assert.equal(clean.includes('hunter2'), false);
 
-  const valid = validateImportedScans({
-    scans: [
-      {
-        id: 'imp-1',
-        url: 'https://shop.example.org',
-        client: 'Shop Co',
-        tester: 'Jordan',
-        findings: sampleFindings,
-      },
-    ],
-  });
-  assert.equal(valid.valid, true);
-  assert.equal(valid.scans?.length, 1);
-  assert.equal(formatDuration(125), '02:05');
+  const longFinding: Finding = {
+    ...baseFindings[0],
+    evidence: 'A'.repeat(2500),
+  };
+  const prompt = buildFindingAiPrompt(longFinding);
+  assert.equal(prompt.endsWith('How do I fix this?'), true);
+  assert.equal(prompt.length < 1800, true);
 });

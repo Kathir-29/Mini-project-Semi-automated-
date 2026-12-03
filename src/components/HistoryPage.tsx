@@ -1,63 +1,114 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
   ExternalLink,
   GitCompareArrows,
   History,
-  PlusCircle,
-  Trash2,
+  Loader2,
+  RefreshCw,
   X,
 } from 'lucide-react';
-import type { ScanComparison, ScanRecord } from '../types/scan';
-import {
-  calculateSecurityScore,
-  compareScans,
-  countBySeverity,
-  formatDateShort,
-  TOOL_LABELS,
-} from '../utils/security';
-import { ConfirmDialog } from './ConfirmDialog';
+import { useAppContext } from '../context/AppContext';
+import type { ScanComparisonResult, ScanListItem } from '../types';
+import { ApiError, getScanDetail, listScans } from '../services/api';
+import { DEMO_SCAN_LIST, getDemoScanById } from '../data/demoData';
+import { compareTwoScans, formatDateTime, TOOL_LABELS } from '../utils/security';
+import { BackendOfflineCard } from './BackendOfflineCard';
 import { SeverityBadge } from './SeverityBadge';
 
-interface HistoryPageProps {
-  scans: ScanRecord[];
-  activeScanId: string | null;
-  onOpenScan: (scanId: string) => void;
-  onDeleteScan: (scanId: string) => void;
-  onStartNew: () => void;
-}
+export function HistoryPage() {
+  const { demoMode, currentScan, loadScanById, navigate, notify } = useAppContext();
 
-export function HistoryPage({
-  scans,
-  activeScanId,
-  onOpenScan,
-  onDeleteScan,
-  onStartNew,
-}: HistoryPageProps) {
-  const [pendingDelete, setPendingDelete] = useState<ScanRecord | null>(null);
-  const [comparison, setComparison] = useState<ScanComparison | null>(null);
+  const [scans, setScans] = useState<ScanListItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-  const handleCompareWithPrevious = (index: number) => {
-    const current = scans[index];
-    const previous = scans[index + 1];
-    if (!current || !previous) return;
-    setComparison(compareScans(current, previous));
+  const [compareA, setCompareA] = useState<string>('');
+  const [compareB, setCompareB] = useState<string>('');
+  const [comparing, setComparing] = useState(false);
+  const [comparison, setComparison] = useState<ScanComparisonResult | null>(null);
+
+  const fetchHistory = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    if (demoMode) {
+      setScans(DEMO_SCAN_LIST);
+      setLoading(false);
+      return;
+    }
+    try {
+      const items = await listScans();
+      setScans(Array.isArray(items) ? items : []);
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.detail : 'Failed to load scan history.';
+      setError(msg);
+      setScans([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [demoMode]);
+
+  useEffect(() => {
+    void fetchHistory();
+  }, [fetchHistory]);
+
+  const handleRunCompare = async () => {
+    if (!compareA || !compareB || compareA === compareB) {
+      notify('warning', 'Select two different scans to compare');
+      return;
+    }
+    setComparing(true);
+    try {
+      const [detailA, detailB] = demoMode
+        ? [getDemoScanById(compareA), getDemoScanById(compareB)]
+        : await Promise.all([getScanDetail(compareA), getScanDetail(compareB)]);
+
+      if (!detailA || !detailB) {
+        notify('error', 'Comparison failed', 'One of the selected scans could not be loaded.');
+        return;
+      }
+
+      const [newer, older] =
+        new Date(detailA.created).getTime() >= new Date(detailB.created).getTime()
+          ? [detailA, detailB]
+          : [detailB, detailA];
+
+      setComparison(compareTwoScans(newer, older));
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.detail : 'Failed to compare scans.';
+      notify('error', 'Comparison failed', msg);
+    } finally {
+      setComparing(false);
+    }
   };
+
+  if (loading) {
+    return (
+      <div className="space-y-4 animate-pulse" aria-label="Loading scan history">
+        <div className="h-9 w-48 rounded-lg bg-slate-800" />
+        <div className="h-64 rounded-xl bg-slate-800/80" />
+      </div>
+    );
+  }
+
+  if (error) {
+    return <BackendOfflineCard reason={error} onRetry={() => void fetchHistory()} />;
+  }
 
   if (scans.length === 0) {
     return (
-      <div className="max-w-2xl mx-auto py-16 text-center rounded-xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/70 p-8">
-        <History className="w-10 h-10 mx-auto text-slate-400" />
-        <h2 className="mt-4 text-lg font-semibold text-slate-900 dark:text-white">
-          No scan history saved
+      <div className="max-w-xl mx-auto my-12 text-center rounded-xl border border-slate-800 bg-[#0d1629]/90 p-8">
+        <History className="w-10 h-10 mx-auto text-slate-500" />
+        <h2 className="mt-4 text-lg font-semibold text-white">
+          No scan yet – start one from New Scan
         </h2>
-        <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
-          Completed assessments are automatically stored in your browser so you can reopen reports or compare posture over time.
+        <p className="mt-1.5 text-sm text-slate-400">
+          Completed scans stored on your FastAPI backend will appear here.
         </p>
         <button
           type="button"
-          onClick={onStartNew}
+          onClick={() => navigate('/new-scan')}
           className="mt-5 inline-flex items-center gap-2 px-5 py-2.5 rounded-lg text-sm font-semibold text-white bg-cyan-600 hover:bg-cyan-500 transition-colors"
         >
           Start First Scan
@@ -71,96 +122,145 @@ export function HistoryPage({
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Scan History
-          </h1>
-          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Reopen past assessments, compare posture against previous runs, or remove old records.
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">Scan History</h1>
+          <p className="mt-1 text-sm text-slate-400">
+            Saved assessments from <span className="font-mono">GET /api/scans</span>
           </p>
         </div>
         <button
           type="button"
-          onClick={onStartNew}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold text-white bg-cyan-600 hover:bg-cyan-500 transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto"
+          onClick={() => void fetchHistory()}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-700 text-slate-300 hover:bg-slate-800 self-start sm:self-auto"
         >
-          <PlusCircle className="w-4 h-4" />
-          New Scan
+          <RefreshCw className="w-3.5 h-3.5" />
+          Refresh
         </button>
       </div>
 
-      {/* Inline Comparison Drawer */}
+      {/* Compare Two Scans Control */}
+      {scans.length >= 2 && (
+        <div className="rounded-xl border border-slate-800 bg-[#0d1629]/90 p-4 flex flex-col lg:flex-row lg:items-end gap-3">
+          <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="compare-scan-a" className="block text-xs font-medium text-slate-300 mb-1">
+                First scan (Baseline / Newer)
+              </label>
+              <select
+                id="compare-scan-a"
+                value={compareA}
+                onChange={(e) => setCompareA(e.target.value)}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-700 bg-slate-950 text-slate-200 focus:outline-none focus:border-cyan-500"
+              >
+                <option value="">Select a scan...</option>
+                {scans.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {formatDateTime(s.created)} · {s.request.url} ({s.summary.score}/100)
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="compare-scan-b" className="block text-xs font-medium text-slate-300 mb-1">
+                Second scan
+              </label>
+              <select
+                id="compare-scan-b"
+                value={compareB}
+                onChange={(e) => setCompareB(e.target.value)}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-700 bg-slate-950 text-slate-200 focus:outline-none focus:border-cyan-500"
+              >
+                <option value="">Select a second scan...</option>
+                {scans.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {formatDateTime(s.created)} · {s.request.url} ({s.summary.score}/100)
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={!compareA || !compareB || compareA === compareB || comparing}
+            onClick={() => void handleRunCompare()}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold text-white bg-cyan-600 hover:bg-cyan-500 disabled:bg-slate-800 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0"
+          >
+            {comparing ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <GitCompareArrows className="w-3.5 h-3.5" />
+            )}
+            Compare two scans
+          </button>
+        </div>
+      )}
+
+      {/* Comparison Results */}
       {comparison && (
-        <div className="rounded-xl border border-cyan-500/40 bg-white/95 dark:bg-slate-900/90 p-5 space-y-4">
+        <div className="rounded-xl border border-cyan-500/40 bg-[#0d1629] p-5 space-y-4">
           <div className="flex items-start justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                Scan Comparison: {comparison.currentScan.client}
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Comparing {formatDateShort(comparison.currentScan.startedAt)} against previous run on{' '}
-                {formatDateShort(comparison.previousScan.startedAt)}
+              <h2 className="text-base font-semibold text-white">Scan Comparison</h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Newer ({formatDateTime(comparison.newerScan.created)}) vs Older ({formatDateTime(comparison.olderScan.created)}) · Matched by tool + title + location
               </p>
             </div>
             <button
               type="button"
               onClick={() => setComparison(null)}
-              aria-label="Close scan comparison"
-              className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+              aria-label="Close comparison"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3.5 bg-slate-50/70 dark:bg-slate-950/50">
-              <span className="text-xs text-slate-500 dark:text-slate-400">Risk Score Change</span>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3.5">
+              <span className="text-xs text-slate-400">Score Delta</span>
               <p
                 className={`mt-1 text-xl font-bold font-mono tabular-nums ${
                   comparison.scoreDelta > 0
-                    ? 'text-emerald-600 dark:text-emerald-400'
+                    ? 'text-emerald-400'
                     : comparison.scoreDelta < 0
-                      ? 'text-red-600 dark:text-red-400'
-                      : 'text-slate-700 dark:text-slate-300'
+                      ? 'text-red-400'
+                      : 'text-slate-300'
                 }`}
               >
-                {comparison.scoreDelta > 0 ? `+${comparison.scoreDelta}` : comparison.scoreDelta} pts
+                {comparison.scoreDelta > 0 ? `+${comparison.scoreDelta}` : comparison.scoreDelta}
               </p>
             </div>
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3.5 bg-slate-50/70 dark:bg-slate-950/50">
-              <span className="text-xs text-emerald-700 dark:text-emerald-400">Resolved Issues</span>
-              <p className="mt-1 text-xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                {comparison.resolvedFindings.length}
-              </p>
-            </div>
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3.5 bg-slate-50/70 dark:bg-slate-950/50">
-              <span className="text-xs text-red-700 dark:text-red-400">New Issues</span>
-              <p className="mt-1 text-xl font-bold font-mono tabular-nums text-red-600 dark:text-red-400">
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3.5">
+              <span className="text-xs text-red-400">New Findings</span>
+              <p className="mt-1 text-xl font-bold font-mono tabular-nums text-red-400">
                 {comparison.newFindings.length}
               </p>
             </div>
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3.5 bg-slate-50/70 dark:bg-slate-950/50">
-              <span className="text-xs text-slate-500 dark:text-slate-400">Unchanged Issues</span>
-              <p className="mt-1 text-xl font-bold font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                {comparison.persistingFindings.length}
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3.5">
+              <span className="text-xs text-emerald-400">Fixed Findings</span>
+              <p className="mt-1 text-xl font-bold font-mono tabular-nums text-emerald-400">
+                {comparison.fixedFindings.length}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3.5">
+              <span className="text-xs text-slate-400">Still Open</span>
+              <p className="mt-1 text-xl font-bold font-mono tabular-nums text-white">
+                {comparison.stillOpenFindings.length}
               </p>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
-              <h3 className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 mb-2">
-                Resolved Since Previous Scan ({comparison.resolvedFindings.length})
+              <h3 className="text-xs font-semibold text-red-400 mb-2">
+                New ({comparison.newFindings.length})
               </h3>
-              {comparison.resolvedFindings.length === 0 ? (
-                <p className="text-xs text-slate-500">No findings were resolved between these runs.</p>
+              {comparison.newFindings.length === 0 ? (
+                <p className="text-xs text-slate-500">None</p>
               ) : (
-                <ul className="space-y-1.5">
-                  {comparison.resolvedFindings.map((f) => (
-                    <li
-                      key={f.id}
-                      className="text-xs flex items-center gap-2 text-slate-700 dark:text-slate-300"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                <ul className="space-y-1.5 text-xs">
+                  {comparison.newFindings.map((f) => (
+                    <li key={f.id} className="flex items-center gap-2 text-slate-200">
                       <SeverityBadge severity={f.severity} size="xs" />
                       <span className="truncate">{f.title}</span>
                     </li>
@@ -170,20 +270,34 @@ export function HistoryPage({
             </div>
 
             <div>
-              <h3 className="text-xs font-semibold text-red-700 dark:text-red-400 mb-2">
-                Newly Introduced Findings ({comparison.newFindings.length})
+              <h3 className="text-xs font-semibold text-emerald-400 mb-2">
+                Fixed ({comparison.fixedFindings.length})
               </h3>
-              {comparison.newFindings.length === 0 ? (
-                <p className="text-xs text-slate-500">No newly introduced vulnerabilities detected.</p>
+              {comparison.fixedFindings.length === 0 ? (
+                <p className="text-xs text-slate-500">None</p>
               ) : (
-                <ul className="space-y-1.5">
-                  {comparison.newFindings.map((f) => (
-                    <li
-                      key={f.id}
-                      className="text-xs flex items-center gap-2 text-slate-700 dark:text-slate-300"
-                    >
+                <ul className="space-y-1.5 text-xs">
+                  {comparison.fixedFindings.map((f) => (
+                    <li key={f.id} className="flex items-center gap-2 text-slate-200">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span className="truncate">{f.title}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div>
+              <h3 className="text-xs font-semibold text-slate-300 mb-2">
+                Still Open ({comparison.stillOpenFindings.length})
+              </h3>
+              {comparison.stillOpenFindings.length === 0 ? (
+                <p className="text-xs text-slate-500">None</p>
+              ) : (
+                <ul className="space-y-1.5 text-xs">
+                  {comparison.stillOpenFindings.slice(0, 8).map((f) => (
+                    <li key={f.id} className="flex items-center gap-2 text-slate-400">
                       <SeverityBadge severity={f.severity} size="xs" />
-                      <span className="text-slate-500">{TOOL_LABELS[f.tool]}</span>
                       <span className="truncate">{f.title}</span>
                     </li>
                   ))}
@@ -195,104 +309,61 @@ export function HistoryPage({
       )}
 
       {/* History Table */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-900/75 overflow-hidden">
+      <div className="rounded-xl border border-slate-800 bg-[#0d1629]/90 overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-sm">
             <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 bg-slate-50/80 dark:bg-slate-950/40">
-                <th className="py-3 px-4 font-medium">Client &amp; Target URL</th>
+              <tr className="border-b border-slate-800 text-xs text-slate-400 bg-slate-950/50">
                 <th className="py-3 px-4 font-medium">Date</th>
-                <th className="py-3 px-4 font-medium">Risk Score</th>
-                <th className="py-3 px-4 font-medium">Issue Breakdown</th>
-                <th className="py-3 px-4 font-medium text-right">Actions</th>
+                <th className="py-3 px-4 font-medium">Target</th>
+                <th className="py-3 px-4 font-medium">Mode</th>
+                <th className="py-3 px-4 font-medium">Tools</th>
+                <th className="py-3 px-4 font-medium">Score / Grade</th>
+                <th className="py-3 px-4 font-medium">Status</th>
+                <th className="py-3 px-4 font-medium text-right">Action</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80">
-              {scans.map((scan, index) => {
-                const { score, grade } = calculateSecurityScore(scan.findings);
-                const counts = countBySeverity(scan.findings);
-                const isSelected = scan.id === activeScanId;
-                const hasPrevious = index < scans.length - 1;
-
+            <tbody className="divide-y divide-slate-800/80">
+              {scans.map((scan) => {
+                const isSelected = currentScan?.id === scan.id;
                 return (
                   <tr
                     key={scan.id}
                     className={`transition-colors ${
-                      isSelected
-                        ? 'bg-cyan-50/50 dark:bg-cyan-950/20'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/35'
+                      isSelected ? 'bg-cyan-950/25' : 'hover:bg-slate-800/35'
                     }`}
                   >
+                    <td className="py-3.5 px-4 text-xs text-slate-300 whitespace-nowrap tabular-nums">
+                      {formatDateTime(scan.created)}
+                    </td>
                     <td className="py-3.5 px-4">
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-slate-900 dark:text-white">
-                          {scan.client}
-                        </span>
-                        {isSelected && (
-                          <span className="text-[11px] font-medium text-cyan-700 dark:text-cyan-400">
-                            · Active
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-0.5 text-xs font-mono text-slate-500 dark:text-slate-400 truncate max-w-sm">
-                        {scan.url}
-                      </div>
+                      <p className="font-mono text-xs text-white truncate max-w-xs">
+                        {scan.request.url}
+                      </p>
+                      <p className="text-[11px] text-slate-400">{scan.request.client}</p>
                     </td>
-                    <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap tabular-nums">
-                      {formatDateShort(scan.startedAt)}
+                    <td className="py-3.5 px-4 text-xs text-slate-300 capitalize">
+                      {scan.request.mode}
                     </td>
-                    <td className="py-3.5 px-4 whitespace-nowrap">
-                      <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-white">
-                        {score}/100
-                      </span>
-                      <span className="ml-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
-                        (Grade {grade})
-                      </span>
+                    <td className="py-3.5 px-4 text-xs text-slate-400 whitespace-nowrap">
+                      {scan.request.tools.map((t) => TOOL_LABELS[t]).join(' · ')}
                     </td>
-                    <td className="py-3.5 px-4 whitespace-nowrap">
-                      <div className="flex items-center gap-2 text-xs font-mono tabular-nums">
-                        <span className="text-red-700 dark:text-red-400 font-semibold">
-                          {counts.Critical}C
-                        </span>
-                        <span className="text-red-600 dark:text-red-400">{counts.High}H</span>
-                        <span className="text-orange-600 dark:text-orange-400">
-                          {counts.Medium}M
-                        </span>
-                        <span className="text-amber-600 dark:text-amber-400">{counts.Low}L</span>
-                        <span className="text-slate-500">{counts.Info}I</span>
-                      </div>
+                    <td className="py-3.5 px-4 whitespace-nowrap font-mono tabular-nums">
+                      <span className="font-bold text-white">{scan.summary.score}/100</span>
+                      <span className="ml-1.5 text-xs text-cyan-400">Grade {scan.summary.grade}</span>
+                    </td>
+                    <td className="py-3.5 px-4 text-xs capitalize text-slate-300">
+                      {scan.status}
                     </td>
                     <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => onOpenScan(scan.id)}
-                          aria-label={`Open scan for ${scan.client}`}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          Open
-                        </button>
-                        {hasPrevious && (
-                          <button
-                            type="button"
-                            onClick={() => handleCompareWithPrevious(index)}
-                            aria-label={`Compare ${scan.client} scan with previous`}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-cyan-500/40 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-50 dark:hover:bg-cyan-950/50 transition-colors"
-                          >
-                            <GitCompareArrows className="w-3.5 h-3.5" />
-                            Compare
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setPendingDelete(scan)}
-                          aria-label={`Delete scan for ${scan.client}`}
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void loadScanById(scan.id, true)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white transition-colors"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Open
+                      </button>
                     </td>
                   </tr>
                 );
@@ -301,31 +372,6 @@ export function HistoryPage({
           </table>
         </div>
       </div>
-
-      <ConfirmDialog
-        open={Boolean(pendingDelete)}
-        title="Delete scan record?"
-        description={
-          pendingDelete
-            ? `Permanently remove the assessment for ${pendingDelete.client} (${pendingDelete.url}) from local history? This cannot be undone.`
-            : ''
-        }
-        confirmLabel="Delete Scan"
-        onCancel={() => setPendingDelete(null)}
-        onConfirm={() => {
-          if (pendingDelete) {
-            onDeleteScan(pendingDelete.id);
-            if (
-              comparison &&
-              (comparison.currentScan.id === pendingDelete.id ||
-                comparison.previousScan.id === pendingDelete.id)
-            ) {
-              setComparison(null);
-            }
-          }
-          setPendingDelete(null);
-        }}
-      />
     </div>
   );
 }
